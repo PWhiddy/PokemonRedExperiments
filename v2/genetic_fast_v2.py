@@ -168,7 +168,7 @@ class GeneticTrainer:
         self.genome_dim = self.base_genome.size
         self.writer = SummaryWriter(log_dir=session_path)
         self.total_env_steps = 0
-        self.log_interval_seconds = 10.0
+        self.log_interval_seconds = 1200.0
         self.last_speed_log_time = time.monotonic()
         self.last_speed_log_steps = 0
         self.parameter_specs = [
@@ -199,18 +199,7 @@ class GeneticTrainer:
         with torch.inference_mode():
             logits = self.vectorized_policy(params, obs_torch)
         
-            g = torch.Generator(device=logits.device)
-            g.seed()
-            
-            # torch.rand is a simple element-wise op, much safer than multinomial/softmax
-            uniform_noise = torch.rand(logits.shape, generator=g, device=logits.device)
-            
-            # 2. Transform the uniform noise into Gumbel noise
-            # Adding a tiny epsilon (1e-20) prevents log(0)
-            gumbel_noise = -torch.log(-torch.log(uniform_noise + 1e-20))
-            
-            # 3. Add the noise to the raw logits and use the exact argmax function you know works
-            return torch.argmax(logits + gumbel_noise, dim=1).detach().cpu().numpy()
+        return np.clip( torch.distributions.Categorical(logits=logits).sample().detach().cpu().numpy(), a_min=0, a_max=6)
         #return torch.argmax(logits, dim=1).detach().cpu().numpy()
 
     def unflatten_genomes(self, flat_genomes):
@@ -307,7 +296,7 @@ class GeneticTrainer:
     def train(self, generations, population, config, save_every):
         best_fitness = -np.inf
         best_genome = population[0].copy()
-        eval_steps = 100
+        eval_steps = 10
 
         for generation in range(generations):
             round_start = time.monotonic()
@@ -356,7 +345,7 @@ class GeneticTrainer:
                 )
 
             population = self.next_generation(population, fitness)
-            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.15)))
+            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.05)))
 
         self.writer.close()
         return best_genome, best_fitness
@@ -375,7 +364,7 @@ if __name__ == "__main__":
         "save_final_state": False,
         "early_stop": False,
         "action_freq": 24,
-        "init_state": "../init.state",
+        "init_state": "./updated_pyboy_init.state",
         "max_steps": ep_length,
         "print_rewards": True,
         "save_video": False,
@@ -389,12 +378,12 @@ if __name__ == "__main__":
 
     num_cpu = 32
     population_size = 32
-    generations = 10_000
+    generations = 100_000
     elite_count = 4
     init_noise_std = 0.02
-    mutation_std = 0.06
+    mutation_std = 0.01
     mutation_decay = 0.9999
-    min_mutation_std = 0.01
+    min_mutation_std = 0.001
     save_every = 10
     recent_action_embed_dim = 4
 
