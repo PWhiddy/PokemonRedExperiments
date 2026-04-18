@@ -142,6 +142,7 @@ def one_policy_forward(policy, params, obs):
 class GeneticTrainer:
     def __init__(
         self,
+        env_maker,
         env,
         policy,
         session_path,
@@ -153,6 +154,7 @@ class GeneticTrainer:
         seed,
         device,
     ):
+        self.env_maker = env_maker
         self.env = env
         self.policy = policy
         self.session_path = session_path
@@ -199,7 +201,7 @@ class GeneticTrainer:
         with torch.inference_mode():
             logits = self.vectorized_policy(params, obs_torch)
         
-        return np.clip( torch.distributions.Categorical(logits=logits).sample().detach().cpu().numpy(), a_min=0, a_max=6)
+        return np.clip( torch.distributions.Categorical(logits=logits).sample().detach().cpu().numpy(), a_min=0, a_max=5)
         #return torch.argmax(logits, dim=1).detach().cpu().numpy()
 
     def unflatten_genomes(self, flat_genomes):
@@ -296,11 +298,39 @@ class GeneticTrainer:
     def train(self, generations, population, config, save_every):
         best_fitness = -np.inf
         best_genome = population[0].copy()
-        eval_steps = 10
+        eval_steps = 4000
 
         for generation in range(generations):
             round_start = time.monotonic()
-            fitness, metadata = self.evaluate_population(population, eval_steps)
+            
+            # --- RETRY LOGIC INJECTION ---
+            max_retries = 10
+            for attempt in range(max_retries):
+                try:
+                    fitness, metadata = self.evaluate_population(population, eval_steps)
+                    break  # Break out of retry loop if successful
+                except (EOFError, BrokenPipeError, ConnectionResetError) as e:
+                    print(f"\n[Warning] Worker crash detected (Attempt {attempt + 1}/{max_retries}): {e}", flush=True)
+                    
+                    # --- AGGRESSIVE CLEANUP ---
+                    # Do NOT use self.env.close() here. It will wait for frozen workers and hang forever.
+                    try:
+                        if hasattr(self.env, 'processes'):
+                            for p in self.env.processes:
+                                p.terminate()           # Send SIGTERM (ask to stop)
+                                p.join(timeout=1.0)     # Give it exactly 1 second to comply
+                                if p.is_alive():
+                                    p.kill()            # Send SIGKILL (force hardware stop)
+                    except Exception as cleanup_err:
+                        print(f"Cleanup error: {cleanup_err}", flush=True)
+                    # --------------------------
+                        
+                    if attempt == max_retries - 1:
+                        raise RuntimeError("Max retries reached. Environments keep crashing.")
+                        
+                    print("Rebuilding environments and retrying generation...", flush=True)
+                    self.env = self.env_maker()           # -----------------------------
+
             gen_best_idx = int(np.argmax(fitness))
             gen_best_fitness = float(fitness[gen_best_idx])
             gen_mean_fitness = float(np.mean(fitness))
@@ -317,11 +347,11 @@ class GeneticTrainer:
                     best_genome,
                     config,
                 )
-
+            mut_std = self.mutation_std
             print(
                 f"round={generation} steps={eval_steps} wall_time_s={round_elapsed:.2f} "
                 f"max_reward={gen_best_fitness:.4f} avg_reward={gen_mean_fitness:.4f} "
-                f"std_reward={gen_std_fitness:.4f}",
+                f"std_reward={gen_std_fitness:.4f} mutation_std={mut_std}",
                 flush=True,
             )
 
@@ -345,7 +375,7 @@ class GeneticTrainer:
                 )
 
             population = self.next_generation(population, fitness)
-            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.05)))
+            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.03)))
 
         self.writer.close()
         return best_genome, best_fitness
@@ -382,7 +412,7 @@ if __name__ == "__main__":
     elite_count = 4
     init_noise_std = 0.02
     mutation_std = 0.01
-    mutation_decay = 0.9999
+    mutation_decay = 0.997
     min_mutation_std = 0.001
     save_every = 10
     recent_action_embed_dim = 4
@@ -402,10 +432,15 @@ if __name__ == "__main__":
     print(f"using device: {device}")
     print(f"using vec env start method: {start_method}")
 
-    env = SubprocVecEnv(
-        [make_env(i, env_config, seed=seed) for i in range(num_cpu)],
-        start_method=start_method,
-    )
+    # --- FACTORY METHOD INJECTION ---
+    def make_vec_env():
+        return SubprocVecEnv(
+            [make_env(i, env_config, seed=seed) for i in range(num_cpu)],
+            start_method=start_method,
+        )
+
+    env = make_vec_env()
+    # --------------------------------
 
     policy = GeneticPolicy(
         action_count=env.action_space.n,
@@ -414,6 +449,7 @@ if __name__ == "__main__":
     ).to(device)
 
     trainer = GeneticTrainer(
+        env_maker=make_vec_env,  # Passed here
         env=env,
         policy=policy,
         session_path=sess_path,
@@ -451,15 +487,15 @@ if __name__ == "__main__":
         file_name = ""
     else:
         file_name = sys.stdin.read().strip()
-
+    
     checkpoint_path = Path(file_name)
     if file_name and checkpoint_path.suffix != ".pt":
         checkpoint_path = checkpoint_path.with_suffix(".pt")
 
     if file_name and exists(checkpoint_path):
         print("\nloading checkpoint")
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-        population = trainer.initialize_population(init_noise_std=0.0)
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        population = trainer.initialize_population(init_noise_std=init_noise_std)
         population[0] = checkpoint["best_genome"].astype(np.float32)
         trainer.mutation_std = float(checkpoint.get("mutation_std", mutation_std))
     else:
