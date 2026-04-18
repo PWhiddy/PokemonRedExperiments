@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import time
+import traceback
+import faulthandler  # <-- Added for C-level crash detection
 from os.path import exists
 from pathlib import Path
 
@@ -25,6 +27,9 @@ def make_env(rank, env_conf, seed=0):
     """
 
     def _init():
+        # Enable C-level crash tracebacks for this specific worker
+        faulthandler.enable() 
+        
         env = StreamWrapper(
             RedGymEnv(env_conf),
             stream_metadata={
@@ -202,7 +207,6 @@ class GeneticTrainer:
             logits = self.vectorized_policy(params, obs_torch)
         
         return np.clip( torch.distributions.Categorical(logits=logits).sample().detach().cpu().numpy(), a_min=0, a_max=5)
-        #return torch.argmax(logits, dim=1).detach().cpu().numpy()
 
     def unflatten_genomes(self, flat_genomes):
         params = {}
@@ -298,7 +302,7 @@ class GeneticTrainer:
     def train(self, generations, population, config, save_every):
         best_fitness = -np.inf
         best_genome = population[0].copy()
-        eval_steps = 4000
+        eval_steps = 10000
 
         for generation in range(generations):
             round_start = time.monotonic()
@@ -309,24 +313,45 @@ class GeneticTrainer:
                 try:
                     fitness, metadata = self.evaluate_population(population, eval_steps)
                     break  # Break out of retry loop if successful
-                except (EOFError, BrokenPipeError, ConnectionResetError) as e:
-                    print(f"\n[Warning] Worker crash detected (Attempt {attempt + 1}/{max_retries}): {e}", flush=True)
+                
+                # --- EXCEPTION HANDLING BLOCK ---
+                except Exception as e:
+                    print(f"\n{'='*60}", flush=True)
+                    print(f"[CRITICAL ERROR] Parent caught {type(e).__name__} (Attempt {attempt + 1}/{max_retries})!", flush=True)
+                    print("--- FULL TRACEBACK ---", flush=True)
+                    traceback.print_exc()
+                    
+                    # --- THE ACTUAL DIAGNOSTIC CHECK ---
+                    if hasattr(self.env, 'processes'):
+                        for i, p in enumerate(self.env.processes):
+                            if not p.is_alive():
+                                exitcode = p.exitcode
+                                if exitcode == -9:
+                                    print(f"-> Worker {i} was KILLED by the OS (SIGKILL / Exit Code -9).", flush=True)
+                                    print("   Diagnosis: You are running Out Of Memory (RAM or VRAM). Decrease num_cpu or check for memory leaks.", flush=True)
+                                elif exitcode == -11:
+                                    print(f"-> Worker {i} SEGFAULTED (SIGSEGV / Exit Code -11).", flush=True)
+                                    print("   Diagnosis: C/C++ crash inside PyTorch, Numpy, or PyBoy. Scroll up to look for a 'faulthandler' dump.", flush=True)
+                                else:
+                                    print(f"-> Worker {i} died silently with exit code {exitcode}.", flush=True)
+                    
+                    print(f"{'='*60}\n", flush=True)
                     
                     # --- AGGRESSIVE CLEANUP ---
-                    # Do NOT use self.env.close() here. It will wait for frozen workers and hang forever.
                     try:
                         if hasattr(self.env, 'processes'):
                             for p in self.env.processes:
-                                p.terminate()           # Send SIGTERM (ask to stop)
-                                p.join(timeout=1.0)     # Give it exactly 1 second to comply
-                                if p.is_alive():
-                                    p.kill()            # Send SIGKILL (force hardware stop)
+                                if p.is_alive():  # Only try to kill the ones still living
+                                    p.terminate()           
+                                    p.join(timeout=1.0)     
+                                    if p.is_alive():
+                                        p.kill()            
                     except Exception as cleanup_err:
-                        print(f"Cleanup error: {cleanup_err}", flush=True)
+                        print(f"Cleanup error during worker termination: {cleanup_err}", flush=True)
                     # --------------------------
                         
                     if attempt == max_retries - 1:
-                        raise RuntimeError("Max retries reached. Environments keep crashing.")
+                        raise RuntimeError(f"Max retries reached. Environments keep crashing. Last error: {e}")
                         
                     print("Rebuilding environments and retrying generation...", flush=True)
                     self.env = self.env_maker()           # -----------------------------
@@ -375,7 +400,7 @@ class GeneticTrainer:
                 )
 
             population = self.next_generation(population, fitness)
-            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.03)))
+            eval_steps = max(eval_steps + 1, int(np.ceil(eval_steps * 1.015)))
 
         self.writer.close()
         return best_genome, best_fitness
